@@ -1,0 +1,9 @@
+*/**/_*
+
+*.dproj.local
+*.identcache
+*.skincfg
+AtmApi_project.tvsconfig
+
+Win*
+Linux*
