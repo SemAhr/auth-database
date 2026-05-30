@@ -35,12 +35,12 @@
 --     session_id UUID,
 --     refresh_token_id UUID,
 --     created_at TIMESTAMPTZ,
---     expires_at TIMESTAMPTZ
+--     deadline TIMESTAMPTZ
 --   )
 --   - session_id: Identifier of the created session.
 --   - refresh_token_id: Identifier of the initial refresh token.
 --   - created_at: Timestamp when the session was created.
---   - expires_at: Absolute expiration timestamp of the session.
+--   - deadline: Absolute expiration timestamp of the session.
 --
 -- Business Rules:
 --   - The client must exist and have a persisted enrollment record.
@@ -81,7 +81,7 @@ RETURNS TABLE (
     session_id UUID,
     refresh_token_id UUID,
     created_at TIMESTAMPTZ,
-    expires_at TIMESTAMPTZ
+    deadline TIMESTAMPTZ
 )
 LANGUAGE plpgsql
 AS $$
@@ -91,7 +91,7 @@ DECLARE
     v_new_session_id UUID;
     v_new_token_id UUID;
     v_now TIMESTAMPTZ := now();
-    v_expires_at TIMESTAMPTZ;
+    v_deadline TIMESTAMPTZ;
     v_effective_idle_timeout INTERVAL;
     v_live_conflict_count INTEGER;
 BEGIN
@@ -172,7 +172,7 @@ BEGIN
             USING ERRCODE = 'P0403';
     END IF;
 
-    v_expires_at := v_now + p_session_ttl;
+    v_deadline := v_now + p_session_ttl;
     v_effective_idle_timeout := COALESCE(p_idle_timeout, INTERVAL '3 minutes');
 
     PERFORM 1
@@ -193,8 +193,8 @@ BEGIN
                 OR s.client_id = p_client_id
               )
           AND (
-                v_now > s.expires_at
-                OR v_now > (s.last_activity_at + s.idle_timeout)
+                v_now > s.deadline
+                OR v_now > (s.last_activity_at + s.idle)
               )
         RETURNING s.id
     )
@@ -228,14 +228,14 @@ BEGIN
     INSERT INTO sessions (
         username,
         client_id,
-        expires_at,
+        deadline,
         last_activity_at,
-        idle_timeout
+        idle
     )
     VALUES (
         p_username,
         p_client_id,
-        v_expires_at,
+        v_deadline,
         v_now,
         v_effective_idle_timeout
     )
@@ -250,7 +250,7 @@ BEGIN
     VALUES (
         v_new_session_id,
         p_token_hash,
-        v_expires_at,
+        v_deadline,
         'ACTIVE'
     )
     RETURNING refresh_tokens.id INTO v_new_token_id;
@@ -299,7 +299,7 @@ BEGIN
         v_new_session_id,
         v_new_token_id,
         v_now,
-        v_expires_at;
+        v_deadline;
 
 EXCEPTION
     WHEN unique_violation THEN
@@ -398,7 +398,7 @@ DECLARE
     v_old_token_id UUID;
     v_old_token_status refresh_token_status;
     v_session_status session_status;
-    v_session_expires_at TIMESTAMPTZ;
+    v_session_deadline TIMESTAMPTZ;
     v_session_last_activity_at TIMESTAMPTZ;
     v_session_idle_timeout INTERVAL;
     v_session_client_id UUID;
@@ -443,9 +443,9 @@ BEGIN
         rt.session_id,
         rt.status,
         s.status,
-        s.expires_at,
+        s.deadline,
         s.last_activity_at,
-        s.idle_timeout,
+        s.idle,
         s.client_id,
         s.username
     INTO
@@ -453,7 +453,7 @@ BEGIN
         v_session_id,
         v_old_token_status,
         v_session_status,
-        v_session_expires_at,
+        v_session_deadline,
         v_session_last_activity_at,
         v_session_idle_timeout,
         v_session_client_id,
@@ -557,7 +557,7 @@ BEGIN
 
     v_session_is_live :=
         v_session_status = 'ACTIVE'
-        AND v_now <= v_session_expires_at
+        AND v_now <= v_session_deadline
         AND v_now <= (v_session_last_activity_at + v_session_idle_timeout);
 
     IF NOT v_session_is_live THEN
@@ -614,7 +614,7 @@ BEGIN
     VALUES (
         v_session_id,
         p_new_token_hash,
-        v_session_expires_at,
+        v_session_deadline,
         'ACTIVE'
     )
     RETURNING refresh_tokens.id INTO v_new_token_id;
@@ -682,8 +682,7 @@ BEGIN
     SELECT COUNT(*)::INTEGER
     INTO v_token_count
     FROM refresh_tokens rt
-    WHERE rt.session_id = v_session_id
-      AND rt.status = 'ACTIVE';
+    WHERE rt.session_id = v_session_id;
 
     RETURN QUERY
     SELECT
@@ -967,6 +966,133 @@ EXCEPTION
             USING ERRCODE = 'P0404';
     WHEN check_violation THEN
         RAISE EXCEPTION '400|Invalid compromise parameters'
+            USING ERRCODE = 'P0400';
+END;
+$$;
+
+-- =============================================================================
+-- FUNCTION: update_sessions_activity_batch
+-- =============================================================================
+-- Purpose:
+--   Updates the last_activity_at timestamp for multiple sessions in a single
+--   batch operation. This function is designed to be called by a worker process
+--   every 10 seconds to update session activity timestamps without creating
+--   excessive database connections.
+--
+--   This function implements the following constraints:
+--   - Only updates if new_activity_at > current last_activity_at
+--   - Does not update if new_activity_at > session.deadline
+--   - Does not update if new_activity_at > last_activity_at + idle
+--   - Only operates on ACTIVE sessions
+--
+-- Parameters:
+--   p_updates JSONB[] - Array of JSON objects with structure:
+--     [
+--       {"session_id": "uuid", "activity_at": "2026-05-22T12:34:56Z"},
+--       {"session_id": "uuid", "activity_at": "2026-05-22T12:34:57Z"},
+--       ...
+--     ]
+--
+-- Returns:
+--   TABLE (
+--     updated_count INTEGER,
+--     skipped_count INTEGER
+--   )
+--   - updated_count: Number of sessions successfully updated
+--   - skipped_count: Number of sessions skipped due to constraint violations
+--
+-- Business Rules:
+--   - Session must exist and be in ACTIVE status
+--   - New activity timestamp must be more recent than current last_activity_at
+--   - New activity timestamp must not exceed session expiration time
+--   - New activity timestamp must not exceed the idle timeout threshold
+--   - All updates are atomic (all succeed or all fail)
+--   - No audit events are created (this is a high-frequency operation)
+--
+-- Performance Considerations:
+--   - Uses a single UPDATE statement for efficiency
+--   - Batches updates into one transaction
+--   - Designed to handle hundreds of updates per call
+--   - Prevents connection pooling exhaustion by consolidating many updates
+--
+-- Notes:
+--   - This function should be called by a background worker every 10 seconds
+--   - Worker should batch activity updates and call this function with all
+--     pending updates in a single call
+--   - If a session_id is not found or not ACTIVE, it is silently skipped
+-- =============================================================================
+CREATE OR REPLACE FUNCTION update_sessions_activity_batch(
+    p_updates JSONB[]
+)
+RETURNS TABLE (
+    updated_count INTEGER,
+    skipped_count INTEGER
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_update JSONB;
+    v_session_id UUID;
+    v_activity_at TIMESTAMPTZ;
+    v_now TIMESTAMPTZ := now();
+    v_updated_count INTEGER := 0;
+    v_skipped_count INTEGER := 0;
+BEGIN
+    -- Input validation
+    IF p_updates IS NULL OR array_length(p_updates, 1) IS NULL THEN
+        RETURN QUERY SELECT 0::INTEGER, 0::INTEGER;
+        RETURN;
+    END IF;
+
+    -- Create a temporary table to hold normalized updates
+    CREATE TEMP TABLE temp_activity_updates AS
+    SELECT
+        (upd->>'session_id')::UUID as session_id,
+        (upd->>'activity_at')::TIMESTAMPTZ as activity_at
+    FROM unnest(p_updates) AS upd
+    WHERE upd IS NOT NULL
+        AND upd->>'session_id' IS NOT NULL
+        AND upd->>'activity_at' IS NOT NULL;
+
+    -- Perform batch update with all constraints
+    WITH updated_sessions AS (
+        UPDATE sessions s
+        SET last_activity_at = tau.activity_at
+        FROM temp_activity_updates tau
+        WHERE s.id = tau.session_id
+            AND s.status = 'ACTIVE'
+            -- New activity is more recent than current last_activity_at
+            AND tau.activity_at > s.last_activity_at
+            -- New activity does not exceed session expiration
+            AND tau.activity_at <= s.deadline
+            -- New activity does not exceed idle timeout threshold
+            AND tau.activity_at <= (s.last_activity_at + s.idle)
+        RETURNING s.id
+    )
+    SELECT COUNT(*)::INTEGER INTO v_updated_count FROM updated_sessions;
+
+    -- Calculate skipped records
+    SELECT COUNT(*)::INTEGER INTO v_skipped_count
+    FROM temp_activity_updates tau
+    WHERE NOT EXISTS (
+        SELECT 1 FROM sessions s
+        WHERE s.id = tau.session_id
+            AND s.status = 'ACTIVE'
+            AND tau.activity_at > s.last_activity_at
+            AND tau.activity_at <= s.deadline
+            AND tau.activity_at <= (s.last_activity_at + s.idle)
+    );
+
+    -- Clean up temp table
+    DROP TABLE IF EXISTS temp_activity_updates;
+
+    RETURN QUERY SELECT v_updated_count, v_skipped_count;
+
+EXCEPTION
+    WHEN OTHERS THEN
+        -- Clean up temp table on error
+        DROP TABLE IF EXISTS temp_activity_updates;
+        RAISE EXCEPTION '400|Error during batch activity update: %', SQLERRM
             USING ERRCODE = 'P0400';
 END;
 $$;

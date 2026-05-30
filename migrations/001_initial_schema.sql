@@ -178,9 +178,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   client_id UUID NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
   status session_status NOT NULL DEFAULT 'ACTIVE',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  expires_at TIMESTAMPTZ NOT NULL,
+  deadline TIMESTAMPTZ NOT NULL,
   last_activity_at TIMESTAMPTZ NOT NULL,
-  idle_timeout INTERVAL NOT NULL DEFAULT '180000 milliseconds',
+  idle INTERVAL NOT NULL DEFAULT '00:03:00',
 
   CONSTRAINT sessions_expires_after_created CHECK (expires_at > created_at)
 );
